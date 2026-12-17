@@ -1,6 +1,13 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { api, ApiError, listAll, loadBundle, request } from "../src/api.js";
+import {
+  api,
+  ApiError,
+  listAll,
+  loadBundle,
+  loadWorkspace,
+  request,
+} from "../src/api.js";
 import { bundle, person, project, respond } from "./fixtures.js";
 
 const original = globalThis.fetch;
@@ -15,7 +22,7 @@ test("collection loading follows pagination instead of silently truncating at th
       data:
         calls.length === 1
           ? Array.from({ length: 100 }, (_, id) => ({ id }))
-          : [{ id: 100 }],
+          : [{ id: "00000000-0000-4000-8000-000000000100" }],
       has_more: calls.length === 1,
       limit: 100,
       offset: calls.length === 1 ? 0 : 100,
@@ -33,12 +40,21 @@ test("project and profile writes use independent versions and exclude server-own
     calls.push({ path: String(path), options });
     return respond(project);
   };
-  await api.saveProject({ ...project, nama: "Edited" }, project);
+  await api.saveProject(
+    {
+      ...project,
+      nama: "Edited",
+      parent_project_id: "00000000-0000-4000-8000-000000000042",
+    },
+    project,
+  );
   await api.savePerson(person, person);
   assert.equal(new Headers(calls[0].options?.headers).get("If-Match"), '"3"');
   assert.equal(new Headers(calls[1].options?.headers).get("If-Match"), '"7"');
   const body = JSON.parse(String(calls[0].options?.body));
   assert.equal(body.nama, "Edited");
+  assert.equal(body.parent_project_id, "00000000-0000-4000-8000-000000000042");
+  assert.equal("kode" in body, false);
   for (const key of [
     "id",
     "version",
@@ -65,7 +81,7 @@ test("child writes use the parent version and keep stage completion fields", asy
       doneAt: "",
       src: "",
       catatan: "",
-      assignee_ids: [2],
+      assignee_ids: ["00000000-0000-4000-8000-000000000002"],
     },
     bundle,
   );
@@ -101,10 +117,40 @@ test("aggregate loads reject mixed versions instead of attaching a newer version
   let calls = 0;
   globalThis.fetch = async (path) => {
     calls++;
-    return String(path).endsWith("/1")
+    return String(path).endsWith("/00000000-0000-4000-8000-000000000001")
       ? respond(project)
       : respond({ data: [], version: 4 });
   };
-  await assert.rejects(loadBundle(1), /konsisten/);
+  await assert.rejects(
+    loadBundle("00000000-0000-4000-8000-000000000001"),
+    /konsisten/,
+  );
   assert.equal(calls, 10);
+});
+
+test("project-only access does not request directories without their permissions", async () => {
+  const calls: string[] = [];
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), "http://localhost").pathname.replace(
+      "/api/v1",
+      "",
+    );
+    calls.push(path);
+    if (path === "/projects")
+      return respond({
+        data: [project],
+        limit: 100,
+        offset: 0,
+        has_more: false,
+      });
+    if (path === "/raci-activities") return respond({ data: [] });
+    if (path === `/projects/${project.id}`) return respond(project);
+    return respond({ data: [], version: project.version });
+  };
+  const data = await loadWorkspace(undefined, (p) => p === "projects.view");
+  assert.equal(data.projects.length, 1);
+  assert.deepEqual(data.people, []);
+  assert.deepEqual(data.stakeholders, []);
+  assert.equal(calls.includes("/people"), false);
+  assert.equal(calls.includes("/stakeholders"), false);
 });

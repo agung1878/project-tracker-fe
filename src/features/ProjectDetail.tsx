@@ -1,35 +1,33 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { api, loadBundle } from "../api.js";
 import {
-  Avatar,
-  EmptyState,
-  ErrorNotice,
-  Icon,
-  Progress,
-  StatusBadge,
-} from "../components/ui.js";
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { useAuth } from "../auth.js";
+import { api, ApiError, loadBundle, stageInput } from "../api.js";
+import { ErrorNotice, Progress, StatusBadge } from "../components/ui.js";
+import { ProfileForm, useAction } from "./forms.js";
+import { PersonProfile } from "./TrackerViews.js";
+import { appendStages, standardRaci, standardStages } from "../templates.js";
 import {
-  ProjectForm,
-  StageForm,
-  StakeholderLinksForm,
-  TeamForm,
-  useAction,
-} from "./forms.js";
-import {
+  DIVISIONS,
   ROLES,
   type Assignment,
   type Bundle,
+  type Stage,
+  type StageInput,
   type Workspace,
 } from "../types.js";
-import { formatDate, memberLabel, picName, personName } from "../utils.js";
-
+import { dateOnly, formatDate, personName, picName } from "../utils.js";
 export function ProjectDetail({
   bundle,
   workspace,
   open,
   close,
   saved,
-  remove,
+  refresh,
   disabled,
   markDirty,
 }: {
@@ -38,507 +36,731 @@ export function ProjectDetail({
   open: (node: ReactNode) => void;
   close: () => void;
   saved: () => void;
-  remove: () => void;
+  refresh: () => void;
   disabled: boolean;
-  markDirty: (value: boolean) => void;
+  markDirty: (dirty: boolean) => void;
 }) {
-  const [tab, setTab] = useState("stages"),
-    action = useAction(saved);
-  const [raciDirty, setRaciDirty] = useState(false);
+  const { can } = useAuth();
+  const action = useAction(refresh),
+    p = bundle.project,
+    busy = disabled || action.busy || !can("projects.edit");
+  const drafts = useRef(new Set<number | string>());
   const dirtyChanged = useCallback(
-    (value: boolean) => {
-      setRaciDirty(value);
-      markDirty(value);
+    (id: string | string, value: boolean) => {
+      if (value) drafts.current.add(id);
+      else drafts.current.delete(id);
+      markDirty(drafts.current.size > 0);
     },
     [markDirty],
   );
-  const p = bundle.project,
-    busy = disabled || action.busy;
-  const props = { close, saved };
-  function reorder(index: number, direction: number) {
+  useEffect(() => () => markDirty(false), [markDirty]);
+  const today = dateOnly(new Date()),
+    next = bundle.stages.find((s) => !s.done),
+    late = bundle.stages.filter((s) => !s.done && s.target && s.target < today);
+  const [templateCursor, setTemplateCursor] = useState<Bundle | null>(null);
+  const [templateRemaining, setTemplateRemaining] = useState<
+    StageInput[] | null
+  >(null);
+  async function replaceTemplate() {
+    let current = templateCursor ?? bundle;
+    let inputs = templateRemaining;
+    if (!inputs) {
+      if (
+        bundle.stages.length &&
+        !window.confirm("Ganti semua tahapan dengan tahapan standar?")
+      )
+        return;
+      inputs = standardStages(p);
+      setTemplateRemaining(inputs);
+      setTemplateCursor(current);
+    }
+    await action.run(async () => {
+      for (const stage of [...current.stages]) {
+        await api.removeStage(current, stage);
+        current = {
+          ...current,
+          version: current.version + 1,
+          stages: current.stages.filter((s) => s.id !== stage.id),
+        };
+        setTemplateCursor(current);
+      }
+      const plan = inputs!;
+      await appendStages(current, plan, (next, index) => {
+        current = next;
+        setTemplateCursor(next);
+        setTemplateRemaining(plan.slice(index));
+      });
+      setTemplateCursor(null);
+      setTemplateRemaining(null);
+    });
+  }
+  return (
+    <>
+      <ErrorNotice error={action.error}>
+        {templateCursor && (
+          <p>
+            Operasi berhenti. Perubahan yang sudah diterima tetap tersimpan;
+            muat ulang project untuk meninjaunya.
+          </p>
+        )}
+        <button
+          className="btn sm"
+          onClick={() => {
+            setTemplateCursor(null);
+            setTemplateRemaining(null);
+            action.setError(null);
+            refresh();
+          }}
+        >
+          Muat ulang project
+        </button>
+      </ErrorNotice>
+      <div className="dgrid">
+        <div className="panel">
+          <div className="detail-title">
+            <h2>{p.nama}</h2>
+            <StatusBadge status={p.status} />
+          </div>
+          <div className="info">
+            <div>
+              <small>Parent project</small>
+              {p.parent_project_id ? (
+                <a className="pn" href={`#projects/${p.parent_project_id}`}>
+                  {workspace.projects.find(
+                    (parent) => parent.id === p.parent_project_id,
+                  )?.nama || "Project #" + p.parent_project_id}
+                </a>
+              ) : (
+                "Project utama"
+              )}
+            </div>
+            <div>
+              <small>Klien</small>
+              {p.klien || "–"}
+            </div>
+            <div>
+              <small>Mulai</small>
+              {formatDate(p.mulai)}
+            </div>
+            <div>
+              <small>Target selesai</small>
+              {formatDate(p.selesai)}
+            </div>
+          </div>
+          <div className="detail-note">
+            <small className="mute">Catatan</small>
+            <p>{p.catatan || "Belum ada catatan."}</p>
+          </div>
+        </div>
+        <div className="panel">
+          <div className="prog">
+            <div className="n">{p.progress}%</div>
+            <div style={{ flex: 1 }}>
+              <b>Progres dari tahapan</b>
+              <div className="pb">
+                <i style={{ width: `${p.progress}%` }} />
+              </div>
+              <span className="mute">
+                {p.completed_stages} dari {p.total_stages} tahapan selesai,
+                dihitung berdasarkan bobot.
+              </span>
+            </div>
+          </div>
+          <p style={{ margin: "16px 0 0" }}>
+            {next ? (
+              <>
+                Tahap berikutnya: <b>{next.nama}</b>
+                {next.target ? ` · target ${formatDate(next.target)}` : ""}
+              </>
+            ) : bundle.stages.length ? (
+              "Semua tahapan selesai."
+            ) : (
+              "Belum ada tahapan."
+            )}
+          </p>
+          {late.length > 0 && (
+            <p className="warn">
+              {late.length} tahapan lewat target dan belum dicentang.
+            </p>
+          )}
+        </div>
+      </div>
+      <div className="panel detail-team">
+        <h3>Tim project</h3>
+        <div className="team">
+          {Object.entries(ROLES).map(([role, label]) => (
+            <div key={role}>
+              <small>{label}</small>
+              <div className="ppl">
+                {bundle.members
+                  .filter((m) => m.role === role)
+                  .map((m) => (
+                    <button
+                      key={m.person_id}
+                      className="pn"
+                      disabled={busy}
+                      onClick={() => {
+                        const person = workspace.people.find(
+                          (p) => p.id === m.person_id,
+                        );
+                        if (person)
+                          open(
+                            <PersonProfile
+                              person={person}
+                              workspace={workspace}
+                              close={close}
+                              saved={saved}
+                            />,
+                          );
+                      }}
+                    >
+                      {m.label ? `${m.label}: ` : ""}
+                      {personName(m.person_id, workspace.people)}
+                    </button>
+                  ))}
+                {!bundle.members.some((m) => m.role === role) && (
+                  <span className="mute">–</span>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="stakeholder-line">
+          <small className="mute">Stakeholder di luar tim</small>
+          <div className="button-group">
+            <div className="ppl">
+              {bundle.stakeholderIds
+                .map((id) => workspace.stakeholders.find((s) => s.id === id))
+                .filter((s) => s !== undefined)
+                .map((s) => (
+                  <button
+                    key={s.id}
+                    className="pn sk"
+                    disabled={busy}
+                    onClick={() =>
+                      open(
+                        <ProfileForm
+                          kind="stakeholder"
+                          stakeholder={s}
+                          close={close}
+                          saved={saved}
+                          remove={async () => {
+                            await api.stakeholders(
+                              bundle,
+                              bundle.stakeholderIds.filter((id) => id !== s.id),
+                            );
+                            saved();
+                          }}
+                          context={
+                            <>
+                              <h3>Peran di RACI project ini</h3>
+                              <ul>
+                                {bundle.raci
+                                  .filter((r) => r.stakeholder_id === s.id)
+                                  .map((r) => (
+                                    <li key={r.activity}>
+                                      {r.value}:{" "}
+                                      {
+                                        workspace.activities.find(
+                                          (a) => a.key === r.activity,
+                                        )?.label
+                                      }
+                                    </li>
+                                  ))}
+                              </ul>
+                            </>
+                          }
+                        />,
+                      )
+                    }
+                  >
+                    {s.nama}
+                  </button>
+                ))}
+              {!bundle.stakeholderIds.length && (
+                <span className="mute">Belum ada.</span>
+              )}
+            </div>
+            <select
+              aria-label="Tambah stakeholder"
+              disabled={busy}
+              value=""
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value === "new")
+                  open(
+                    <ProfileForm
+                      kind="stakeholder"
+                      close={close}
+                      saved={saved}
+                      linkedBundle={bundle}
+                    />,
+                  );
+                else if (value)
+                  void action.run(() =>
+                    api.stakeholders(bundle, [...bundle.stakeholderIds, value]),
+                  );
+              }}
+            >
+              <option value="">+ Tambah stakeholder…</option>
+              {workspace.stakeholders
+                .filter((s) => !bundle.stakeholderIds.includes(s.id))
+                .map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.nama} · {s.peran}
+                  </option>
+                ))}
+              <option value="new">Stakeholder baru…</option>
+            </select>
+          </div>
+        </div>
+        <p className="mute" style={{ fontSize: 13 }}>
+          Klik nama untuk melihat profil. Stakeholder bisa diedit langsung dari
+          namanya.
+        </p>
+      </div>
+      <div className="panel">
+        <div className="sh">
+          <div>
+            <h3>Tahapan pengerjaan</h3>
+            <span className="mute">
+              Centang tahapan yang selesai. Bobot menentukan porsinya di
+              progres.
+            </span>
+          </div>
+          <div className="button-group">
+            <button
+              className="btn sm"
+              disabled={busy || Boolean(templateCursor)}
+              onClick={() => void replaceTemplate()}
+            >
+              Pakai tahapan standar
+            </button>
+            <button
+              className="btn sm p"
+              disabled={busy}
+              onClick={() =>
+                void action.run(() =>
+                  api.saveStage(
+                    {
+                      nama: "Tahapan baru",
+                      divisi: "Product",
+                      target: "",
+                      bobot: 1,
+                      done: false,
+                      doneAt: "",
+                      catatan: "",
+                      src: "",
+                      assignee_ids: [],
+                    },
+                    bundle,
+                  ),
+                )
+              }
+            >
+              + Tambah tahapan
+            </button>
+          </div>
+        </div>
+        <div className="scroll">
+          <table className="st">
+            <thead>
+              <tr>
+                <th className="ck">Selesai</th>
+                <th className="num">#</th>
+                <th>Tahapan dan catatan</th>
+                <th>Divisi</th>
+                <th>Penanggung jawab</th>
+                <th>Target</th>
+                <th>Bobot</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {bundle.stages.map((stage, index) => (
+                <StageRow
+                  key={stage.id}
+                  stage={stage}
+                  index={index}
+                  bundle={bundle}
+                  workspace={workspace}
+                  disabled={busy}
+                  refresh={refresh}
+                  dirtyChanged={dirtyChanged}
+                />
+              ))}
+              {!bundle.stages.length && (
+                <tr>
+                  <td colSpan={8} className="mute">
+                    Belum ada tahapan. Pakai tahapan standar, tambah manual,
+                    atau impor dari Plane.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <RaciEditor
+        bundle={bundle}
+        workspace={workspace}
+        disabled={busy}
+        refresh={refresh}
+        dirtyChanged={dirtyChanged}
+      />
+    </>
+  );
+}
+function StageRow({
+  stage,
+  index,
+  bundle,
+  workspace,
+  disabled,
+  refresh,
+  dirtyChanged,
+}: {
+  stage: Stage;
+  index: number;
+  bundle: Bundle;
+  workspace: Workspace;
+  disabled: boolean;
+  refresh: () => void;
+  dirtyChanged: (id: string | string, value: boolean) => void;
+}) {
+  const [snapshot, setSnapshot] = useState(bundle),
+    [draft, setDraft] = useState(stageInput(stage));
+  const baseline = useRef(stageInput(stage)),
+    action = useAction(refresh);
+  const dirty = JSON.stringify(draft) !== JSON.stringify(baseline.current);
+  const conflict =
+    action.error instanceof ApiError &&
+    action.error.code === "version_conflict";
+  useEffect(() => {
+    dirtyChanged(stage.id, dirty);
+    return () => dirtyChanged(stage.id, false);
+  }, [dirty, stage.id, dirtyChanged]);
+  useEffect(() => {
+    if (!dirty && !action.busy) {
+      setDraft(stageInput(stage));
+      baseline.current = stageInput(stage);
+      setSnapshot(bundle);
+    }
+  }, [bundle, stage, dirty, action.busy]);
+  async function save(input: StageInput) {
+    if (JSON.stringify(input) === JSON.stringify(baseline.current) || conflict)
+      return;
+    await action.run(async () => {
+      const result = await api.saveStage(input, snapshot, stage);
+      baseline.current = stageInput(result.data);
+      setDraft(stageInput(result.data));
+      setSnapshot({ ...snapshot, version: result.version });
+    });
+  }
+  const change = <K extends keyof StageInput>(
+    key: K,
+    value: StageInput[K],
+    immediate = false,
+  ) => {
+    const next = { ...draft, [key]: value };
+    setDraft(next);
+    if (immediate) void save(next);
+  };
+  async function reload() {
+    if (!window.confirm("Ganti draf tahapan dengan versi terbaru?")) return;
+    try {
+      const fresh = await loadBundle(bundle.project.id),
+        found = fresh.stages.find((s) => s.id === stage.id);
+      if (!found) {
+        refresh();
+        return;
+      }
+      baseline.current = stageInput(found);
+      setDraft(stageInput(found));
+      setSnapshot(fresh);
+      action.setError(null);
+      refresh();
+    } catch (e) {
+      action.setError(e);
+    }
+  }
+  const busy = disabled || action.busy || conflict;
+  function reorder(direction: number) {
+    if (dirty) {
+      action.setError(
+        new Error("Simpan draf tahapan sebelum mengubah urutan."),
+      );
+      return;
+    }
     const ids = bundle.stages.map((s) => s.id);
     [ids[index], ids[index + direction]] = [ids[index + direction], ids[index]];
     void action.run(() => api.reorder(bundle, ids));
   }
   return (
-    <>
-      <a href="#projects" className="back-link">
-        <Icon name="back" size={16} />
-        Kembali ke semua project
-      </a>
-      <div className="page-heading">
-        <div>
-          <p className="eyebrow">
-            {p.kode || `PROJECT #${p.id}`} · {p.klien || "KLIEN BELUM DIATUR"}
-          </p>
-          <h1>{p.nama}</h1>
-          <p className="muted">
-            Satu tempat untuk tim, keputusan, dan setiap langkah berikutnya.
-          </p>
-        </div>
-        <div className="button-group">
-          <button
-            className="button"
-            disabled={busy}
-            onClick={() => open(<ProjectForm project={p} {...props} />)}
-          >
-            <Icon name="edit" />
-            Edit project
-          </button>
-          <button
-            className="icon-button danger"
-            disabled={busy}
-            aria-label="Hapus project"
-            onClick={remove}
-          >
-            <Icon name="trash" />
-          </button>
-        </div>
-      </div>
-      <ErrorNotice error={action.error} />
-      <div className="project-summary">
-        <div>
-          <span className="meta-label">STATUS PROJECT</span>
-          <StatusBadge status={p.status} />
-        </div>
-        <div>
-          <span className="meta-label">PERIODE</span>
-          <b>
-            {formatDate(p.mulai)} — {formatDate(p.selesai)}
-          </b>
-        </div>
-        <div>
-          <span className="meta-label">PIC PRODUCT</span>
-          <b>{picName(bundle, workspace.people)}</b>
-        </div>
-        <div className="summary-progress">
-          <span className="meta-label">
-            {p.completed_stages}/{p.total_stages} TAHAPAN SELESAI
-          </span>
-          <Progress value={p.progress} />
-        </div>
-      </div>
-      {p.catatan && (
-        <div className="project-note">
-          <Icon name="report" />
-          <p>{p.catatan}</p>
-        </div>
-      )}
-      <div className="detail-tabs" role="tablist" aria-label="Bagian project">
-        {[
-          ["stages", "Tahapan", bundle.stages.length],
-          ["team", "Tim & stakeholder", bundle.members.length],
-          ["raci", "Matriks RACI", ""],
-        ].map(([key, label, count]) => (
-          <button
-            key={key}
-            role="tab"
-            aria-selected={tab === key}
-            aria-controls={`panel-${key}`}
-            id={`tab-${key}`}
-            onClick={() => {
-              if (
-                tab === key ||
-                !raciDirty ||
-                window.confirm("Buang draf RACI yang belum disimpan?")
-              )
-                setTab(String(key));
-            }}
-          >
-            {label}
-            {count !== "" && <span>{count}</span>}
-          </button>
-        ))}
-      </div>
-      {tab === "stages" && (
-        <section
-          className="panel"
-          role="tabpanel"
-          id="panel-stages"
-          aria-labelledby="tab-stages"
-        >
-          <div className="panel-heading">
-            <div>
-              <h2>Tahapan pengerjaan</h2>
-              <p>
-                Setiap langkah berarti. Bobot menentukan kontribusinya pada
-                progres.
-              </p>
-            </div>
-            <button
-              className="button primary"
-              disabled={busy}
-              onClick={() =>
-                open(
-                  <StageForm
-                    bundle={bundle}
-                    people={workspace.people}
-                    {...props}
-                  />,
-                )
-              }
-            >
-              <Icon name="plus" />
-              Tambah tahapan
-            </button>
-          </div>
-          {!bundle.stages.length ? (
-            <EmptyState title="Langkah pertama dimulai di sini">
-              Tambahkan tahapan agar progres project dapat dihitung.
-            </EmptyState>
-          ) : (
-            <div className="stage-list">
-              {bundle.stages.map((s, index) => (
-                <div
-                  key={s.id}
-                  className={`stage-row ${s.done ? "completed" : ""}`}
-                >
-                  <input
-                    type="checkbox"
-                    aria-label={`Selesai: ${s.nama}`}
-                    checked={s.done}
-                    disabled={busy}
-                    onChange={(e) =>
-                      void action.run(() =>
-                        api.saveStage(
-                          {
-                            ...s,
-                            done: e.target.checked,
-                            doneAt: e.target.checked ? "" : s.doneAt,
-                          },
-                          bundle,
-                          s,
-                        ),
-                      )
-                    }
-                  />
-                  <span className="stage-number">
-                    {String(index + 1).padStart(2, "0")}
-                  </span>
-                  <div className="stage-content">
-                    <button
-                      className="text-button stage-title"
-                      disabled={busy}
-                      onClick={() =>
-                        open(
-                          <StageForm
-                            bundle={bundle}
-                            stage={s}
-                            people={workspace.people}
-                            {...props}
-                          />,
-                        )
-                      }
-                    >
-                      {s.nama}
-                    </button>
-                    {s.catatan && <p>{s.catatan}</p>}
-                    <div className="stage-meta">
-                      <span>{s.divisi}</span>
-                      <span>Bobot {s.bobot}</span>
-                      {s.target && (
-                        <span>
-                          <Icon name="clock" size={12} />
-                          {formatDate(s.target)}
-                        </span>
-                      )}
-                      {s.done && s.doneAt && (
-                        <span>Selesai {formatDate(s.doneAt)}</span>
-                      )}
-                      {s.assignee_ids.length > 0 && (
-                        <span>
-                          {s.assignee_ids
-                            .map((id) => personName(id, workspace.people))
-                            .join(", ")}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="stage-actions">
-                    <button
-                      className="icon-button"
-                      aria-label={`Naikkan ${s.nama}`}
-                      disabled={busy || index === 0}
-                      onClick={() => reorder(index, -1)}
-                    >
-                      <Icon name="up" size={15} />
-                    </button>
-                    <button
-                      className="icon-button"
-                      aria-label={`Turunkan ${s.nama}`}
-                      disabled={busy || index === bundle.stages.length - 1}
-                      onClick={() => reorder(index, 1)}
-                    >
-                      <Icon name="down" size={15} />
-                    </button>
-                    <button
-                      className="icon-button danger"
-                      aria-label={`Hapus ${s.nama}`}
-                      disabled={busy}
-                      onClick={() => {
-                        if (window.confirm(`Hapus tahapan “${s.nama}”?`))
-                          void action.run(() => api.removeStage(bundle, s));
-                      }}
-                    >
-                      <Icon name="trash" size={15} />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-      {tab === "team" && (
-        <section
-          role="tabpanel"
-          id="panel-team"
-          aria-labelledby="tab-team"
-          className="team-panels"
-        >
-          <div className="panel">
-            <div className="panel-heading">
-              <div>
-                <h2>Tim project</h2>
-                <p>Orang yang menggerakkan project ini.</p>
-              </div>
-              <button
-                className="button"
-                disabled={busy}
-                onClick={() =>
-                  open(
-                    <TeamForm
-                      bundle={bundle}
-                      people={workspace.people}
-                      {...props}
-                    />,
-                  )
-                }
-              >
-                Atur tim
-              </button>
-            </div>
-            <div className="team-grid">
-              {Object.entries(ROLES).map(([role, label]) => (
-                <div key={role}>
-                  <span className="meta-label">{label}</span>
-                  {bundle.members
-                    .filter((m) => m.role === role)
-                    .map((m) => (
-                      <p key={m.person_id}>
-                        <Avatar
-                          small
-                          name={personName(m.person_id, workspace.people)}
-                        />
-                        {memberLabel(m, workspace.people)}
-                      </p>
-                    ))}
-                  {!bundle.members.some((m) => m.role === role) && (
-                    <p className="muted">Belum ditetapkan</p>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-          <div className="panel">
-            <div className="panel-heading">
-              <div>
-                <h2>Stakeholder</h2>
-                <p>Pemangku kepentingan di luar tim.</p>
-              </div>
-              <button
-                className="button"
-                disabled={busy}
-                onClick={() =>
-                  open(
-                    <StakeholderLinksForm
-                      bundle={bundle}
-                      stakeholders={workspace.stakeholders}
-                      {...props}
-                    />,
-                  )
-                }
-              >
-                Atur stakeholder
-              </button>
-            </div>
-            <div className="linked-stakeholders">
-              {bundle.stakeholderIds
-                .map((id) => workspace.stakeholders.find((s) => s.id === id))
-                .filter((s) => s !== undefined)
-                .map((s) => (
-                  <div key={s.id}>
-                    <Avatar name={s.nama} />
-                    <div>
-                      <b>{s.nama}</b>
-                      <p>
-                        {s.peran} · {s.kanal || "Kanal belum diatur"} ·{" "}
-                        {s.frekuensi || "Frekuensi belum diatur"}
-                      </p>
-                    </div>
-                  </div>
-                ))}
-              {!bundle.stakeholderIds.length && (
-                <p className="muted">Belum ada stakeholder di project ini.</p>
-              )}
-            </div>
-          </div>
-        </section>
-      )}
-      {tab === "raci" && (
-        <RaciEditor
-          key={p.id}
-          bundle={bundle}
-          workspace={workspace}
-          saved={saved}
+    <tr className={draft.done ? "done" : ""}>
+      <td className="ck">
+        <input
+          type="checkbox"
+          checked={draft.done}
+          aria-label={`Selesai: ${draft.nama}`}
           disabled={busy}
-          onDirty={dirtyChanged}
+          onChange={(e) => {
+            const next = { ...draft, done: e.target.checked, doneAt: "" };
+            setDraft(next);
+            void save(next);
+          }}
         />
-      )}
-    </>
-  );
-}
-
-function RaciEditor({
-  bundle,
-  workspace,
-  saved,
-  disabled,
-  onDirty,
-}: {
-  bundle: Bundle;
-  workspace: Workspace;
-  saved: () => void;
-  disabled: boolean;
-  onDirty: (value: boolean) => void;
-}) {
-  const [snapshot, setSnapshot] = useState(bundle),
-    [items, setItems] = useState(bundle.raci),
-    action = useAction(saved);
-  const dirty = JSON.stringify(items) !== JSON.stringify(snapshot.raci);
-  useEffect(() => {
-    onDirty(dirty);
-    return () => onDirty(false);
-  }, [dirty, onDirty]);
-  useEffect(() => {
-    if (!dirty && !action.busy && snapshot.version !== bundle.version) {
-      setSnapshot(bundle);
-      setItems(bundle.raci);
-    }
-  }, [bundle, dirty, action.busy, snapshot.version]);
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-    };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
-  const columns = [
-    { id: undefined, name: picName(snapshot, workspace.people) },
-    ...snapshot.stakeholderIds.map((id) => ({
-      id,
-      name:
-        workspace.stakeholders.find((s) => s.id === id)?.nama ||
-        `Stakeholder #${id}`,
-    })),
-  ];
-  function change(
-    activity: string,
-    stakeholderId: number | undefined,
-    value: string,
-  ) {
-    setItems((old) => [
-      ...old.filter(
-        (r) => !(r.activity === activity && r.stakeholder_id === stakeholderId),
-      ),
-      ...(value
-        ? [
-            {
-              activity,
-              subject:
-                stakeholderId === undefined
-                  ? ("pic" as const)
-                  : ("stakeholder" as const),
-              ...(stakeholderId === undefined
-                ? {}
-                : { stakeholder_id: stakeholderId }),
-              value: value as Assignment["value"],
-            },
-          ]
-        : []),
-    ]);
-  }
-  async function reload() {
-    if (dirty && !window.confirm("Ganti draf RACI dengan versi terbaru?"))
-      return;
-    try {
-      const fresh = await loadBundle(bundle.project.id);
-      setSnapshot(fresh);
-      setItems(fresh.raci);
-      action.setError(null);
-    } catch (error) {
-      action.setError(error);
-    }
-  }
-  return (
-    <section
-      role="tabpanel"
-      id="panel-raci"
-      aria-labelledby="tab-raci"
-      className="panel"
-    >
-      <div className="panel-heading">
-        <div>
-          <h2>Siapa mengerjakan, siapa memutuskan?</h2>
-          <p>
-            R: mengerjakan · A: memutuskan · C: konsultasi · I: diberi info.
-          </p>
-        </div>
-        <button
-          className="button primary"
-          disabled={disabled || action.busy || !dirty}
-          onClick={() =>
-            void action.run(async () => {
-              await api.raci(snapshot, items);
-              setSnapshot((old) => ({ ...old, raci: items }));
-            })
-          }
-        >
-          {action.busy ? "Menyimpan…" : "Simpan RACI"}
-        </button>
-      </div>
-      <div className="raci-notices">
-        <ErrorNotice error={action.error} />
-        {(action.error || dirty) && (
+      </td>
+      <td className="num">{index + 1}</td>
+      <td className="nmc">
+        <textarea
+          className="tn"
+          rows={2}
+          aria-label={`Nama tahapan ${index + 1}`}
+          maxLength={200}
+          disabled={busy}
+          value={draft.nama}
+          onChange={(e) => change("nama", e.target.value)}
+          onBlur={() => void save(draft)}
+        />
+        <textarea
+          className="tc"
+          rows={2}
+          aria-label={`Catatan tahapan ${index + 1}`}
+          placeholder="Catatan tahapan: kendala, keputusan, link dokumen…"
+          maxLength={10000}
+          disabled={busy}
+          value={draft.catatan}
+          onChange={(e) => change("catatan", e.target.value)}
+          onBlur={() => void save(draft)}
+        />
+        {stage.src === "plane" && <span className="src">Dari Plane</span>}
+        <ErrorNotice error={action.error}>
           <button
-            className="text-button"
+            className="btn sm"
             disabled={action.busy}
             onClick={() => void reload()}
           >
-            Muat ulang RACI dari server
+            Muat ulang tahapan (ganti draf)
+          </button>
+        </ErrorNotice>
+        {dirty && !conflict && (
+          <button
+            className="btn sm"
+            disabled={disabled || action.busy}
+            onClick={() => void save(draft)}
+          >
+            Simpan tahapan
           </button>
         )}
+      </td>
+      <td>
+        <select
+          aria-label={`Divisi ${index + 1}`}
+          disabled={busy}
+          value={draft.divisi}
+          onChange={(e) =>
+            change("divisi", e.target.value as StageInput["divisi"], true)
+          }
+        >
+          {DIVISIONS.map((d) => (
+            <option key={d}>{d}</option>
+          ))}
+        </select>
+      </td>
+      <td>
+        <select
+          multiple={draft.assignee_ids.length > 1}
+          aria-label={`Penanggung jawab ${index + 1}`}
+          disabled={busy}
+          value={
+            draft.assignee_ids.length > 1
+              ? draft.assignee_ids.map(String)
+              : String(draft.assignee_ids[0] || "")
+          }
+          onChange={(e) =>
+            change(
+              "assignee_ids",
+              [...e.target.selectedOptions].map((o) => o.value).filter(Boolean),
+              true,
+            )
+          }
+        >
+          <option value="">Pilih penanggung jawab</option>
+          {workspace.people.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.nama}
+            </option>
+          ))}
+        </select>
+      </td>
+      <td
+        className={
+          !draft.done && draft.target && draft.target < dateOnly(new Date())
+            ? "late"
+            : ""
+        }
+      >
+        <input
+          type="date"
+          aria-label={`Target ${index + 1}`}
+          disabled={busy}
+          value={draft.target}
+          onChange={(e) => change("target", e.target.value)}
+          onBlur={() => void save(draft)}
+        />
+      </td>
+      <td>
+        <input
+          type="number"
+          min={1}
+          max={10}
+          aria-label={`Bobot ${index + 1}`}
+          disabled={busy}
+          value={draft.bobot}
+          onChange={(e) => change("bobot", Number(e.target.value))}
+          onBlur={() => void save(draft)}
+        />
+      </td>
+      <td className="act">
+        <button
+          aria-label={`Naikkan ${draft.nama}`}
+          disabled={disabled || action.busy || index === 0}
+          onClick={() => reorder(-1)}
+        >
+          ↑
+        </button>{" "}
+        <button
+          aria-label={`Turunkan ${draft.nama}`}
+          disabled={
+            disabled || action.busy || index === bundle.stages.length - 1
+          }
+          onClick={() => reorder(1)}
+        >
+          ↓
+        </button>{" "}
+        <button
+          className="danger"
+          aria-label={`Hapus ${draft.nama}`}
+          disabled={disabled || action.busy}
+          onClick={() => {
+            if (window.confirm(`Hapus tahapan “${draft.nama}”?`))
+              void action.run(() => api.removeStage(bundle, stage));
+          }}
+        >
+          ✕
+        </button>
+      </td>
+    </tr>
+  );
+}
+function RaciEditor({
+  bundle,
+  workspace,
+  disabled,
+  refresh,
+  dirtyChanged,
+}: {
+  bundle: Bundle;
+  workspace: Workspace;
+  disabled: boolean;
+  refresh: () => void;
+  dirtyChanged: (id: string | string, value: boolean) => void;
+}) {
+  const [snapshot, setSnapshot] = useState(bundle),
+    [items, setItems] = useState(bundle.raci),
+    action = useAction(refresh);
+  const baseline = useRef(bundle.raci),
+    dirty = JSON.stringify(items) !== JSON.stringify(baseline.current),
+    conflict =
+      action.error instanceof ApiError &&
+      action.error.code === "version_conflict";
+  useEffect(() => {
+    dirtyChanged("raci", dirty);
+    return () => dirtyChanged("raci", false);
+  }, [dirty, dirtyChanged]);
+  useEffect(() => {
+    if (!dirty && !action.busy) {
+      setItems(bundle.raci);
+      baseline.current = bundle.raci;
+      setSnapshot(bundle);
+    }
+  }, [bundle, dirty, action.busy]);
+  const columns = [
+    {
+      id: undefined,
+      nama: picName(bundle, workspace.people),
+      peran: "PIC Product project",
+    },
+    ...bundle.stakeholderIds
+      .map((id) => workspace.stakeholders.find((s) => s.id === id))
+      .filter((s) => s !== undefined),
+  ];
+  function save(next: Assignment[]) {
+    setItems(next);
+    void action.run(async () => {
+      const result = (await api.raci(dirty ? snapshot : bundle, next)) as {
+        version: number;
+      };
+      baseline.current = next;
+      setSnapshot({ ...snapshot, version: result.version, raci: next });
+    });
+  }
+  return (
+    <div className="panel" style={{ marginTop: 16 }}>
+      <div className="sh">
+        <div>
+          <h3>RACI stakeholder</h3>
+          <span className="mute">
+            Klik sel untuk ganti: – → R → A → C → I. Tiap keputusan sebaiknya
+            punya tepat satu A.
+          </span>
+        </div>
+        <button
+          className="btn sm"
+          disabled={disabled || action.busy || conflict}
+          onClick={() => {
+            if (window.confirm("Ganti RACI project ini dengan RACI standar?"))
+              save(standardRaci(bundle, workspace));
+          }}
+        >
+          Pakai RACI standar
+        </button>
       </div>
-      <div className="table-scroll">
-        <table className="raci-table">
+      <ErrorNotice error={action.error}>
+        <button
+          className="btn sm"
+          disabled={action.busy}
+          onClick={() => {
+            if (window.confirm("Ganti draf RACI dengan versi terbaru?")) {
+              baseline.current = bundle.raci;
+              setItems(bundle.raci);
+              setSnapshot(bundle);
+              action.setError(null);
+              refresh();
+            }
+          }}
+        >
+          Muat ulang RACI (ganti draf)
+        </button>
+      </ErrorNotice>
+      <div className="scroll">
+        <table className="rc">
           <thead>
             <tr>
-              <th>Aktivitas / keputusan</th>
+              <th>Keputusan atau aktivitas</th>
               {columns.map((c) => (
                 <th key={c.id ?? "pic"}>
-                  {c.name}
-                  <small>
-                    {c.id === undefined ? "PIC Product" : "Stakeholder"}
-                  </small>
+                  {c.nama}
+                  <small>{c.peran}</small>
                 </th>
               ))}
-              <th>Pemeriksaan</th>
+              <th>Cek</th>
             </tr>
           </thead>
           <tbody>
             {workspace.activities.map((a) => {
-              const accountable = items.filter(
+              const count = items.filter(
                 (r) => r.activity === a.key && r.value === "A",
               ).length;
               return (
@@ -552,31 +774,50 @@ function RaciEditor({
                       )?.value || "";
                     return (
                       <td key={c.id ?? "pic"}>
-                        <select
-                          className={`raci-cell raci-${value}`}
-                          aria-label={`${a.label}, ${c.name}`}
-                          value={value}
-                          disabled={disabled || action.busy}
-                          onChange={(e) => change(a.key, c.id, e.target.value)}
+                        <button
+                          className={value}
+                          disabled={disabled || action.busy || conflict}
+                          aria-label={`${a.label}, ${c.nama}: ${value || "tidak terlibat"}`}
+                          onClick={() => {
+                            const values = ["", "R", "A", "C", "I"] as const,
+                              nextValue =
+                                values[(values.indexOf(value) + 1) % 5];
+                            save([
+                              ...items.filter(
+                                (r) =>
+                                  !(
+                                    r.activity === a.key &&
+                                    r.stakeholder_id === c.id
+                                  ),
+                              ),
+                              ...(nextValue
+                                ? [
+                                    {
+                                      activity: a.key,
+                                      subject:
+                                        c.id === undefined
+                                          ? ("pic" as const)
+                                          : ("stakeholder" as const),
+                                      ...(c.id === undefined
+                                        ? {}
+                                        : { stakeholder_id: c.id }),
+                                      value: nextValue,
+                                    },
+                                  ]
+                                : []),
+                            ]);
+                          }}
                         >
-                          {["", "R", "A", "C", "I"].map((v) => (
-                            <option key={v} value={v}>
-                              {v || "—"}
-                            </option>
-                          ))}
-                        </select>
+                          {value || "–"}
+                        </button>
                       </td>
                     );
                   })}
-                  <td>
-                    <span
-                      className={
-                        accountable === 1 ? "check-ok" : "check-warning"
-                      }
-                    >
-                      {accountable === 1
+                  <td className="chk">
+                    <span className={count === 1 ? "ok" : "warn"}>
+                      {count === 1
                         ? "✓ 1 A"
-                        : accountable
+                        : count
                           ? "A lebih dari satu"
                           : "Belum ada A"}
                     </span>
@@ -587,6 +828,19 @@ function RaciEditor({
           </tbody>
         </table>
       </div>
-    </section>
+      <p className="raci-legend">
+        R mengerjakan · A memutuskan dan bertanggung jawab akhir · C dimintai
+        masukan · I diberi info
+      </p>
+      {dirty && !conflict && (
+        <button
+          className="btn sm"
+          disabled={disabled || action.busy}
+          onClick={() => save(items)}
+        >
+          Simpan RACI
+        </button>
+      )}
+    </div>
   );
 }

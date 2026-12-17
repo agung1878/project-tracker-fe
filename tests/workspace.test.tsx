@@ -1,13 +1,7 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react";
-import App from "../src/App.js";
+import { cleanup, fireEvent, render, screen, waitFor } from "./render.js";
+import { TrackerApp as App } from "../src/App.js";
 import type { Assignment, Stage } from "../src/types.js";
 import { person, project, respond } from "./fixtures.js";
 
@@ -21,8 +15,8 @@ afterEach(() => {
 test("a loaded workspace completes a stage and saves RACI using successive project versions", async () => {
   let version = project.version;
   let stage: Stage = {
-    id: 10,
-    project_id: 1,
+    id: "00000000-0000-4000-8000-000000000010",
+    project_id: "00000000-0000-4000-8000-000000000001",
     position: 0,
     nama: "Tahapan uji",
     divisi: "Product",
@@ -32,7 +26,7 @@ test("a loaded workspace completes a stage and saves RACI using successive proje
     doneAt: "",
     catatan: "",
     src: "",
-    assignee_ids: [2],
+    assignee_ids: ["00000000-0000-4000-8000-000000000002"],
   };
   let assignments: Assignment[] = [];
   const writes: {
@@ -53,7 +47,8 @@ test("a loaded workspace completes a stage and saves RACI using successive proje
         body,
       });
       version++;
-      if (path.endsWith("/stages/10")) stage = { ...stage, ...body };
+      if (path.endsWith("/stages/00000000-0000-4000-8000-000000000010"))
+        stage = { ...stage, ...body };
       else if (path.endsWith("/raci")) assignments = body.assignments;
       else throw new Error(`Unexpected write: ${path}`);
       return respond({
@@ -84,10 +79,17 @@ test("a loaded workspace completes a stage and saves RACI using successive proje
       return respond({
         data: [{ key: "scope", label: "Persetujuan scope dan anggaran" }],
       });
-    if (path === "/projects/1") return respond(currentProject);
+    if (path === "/projects/00000000-0000-4000-8000-000000000001")
+      return respond(currentProject);
     const children: Record<string, unknown[]> = {
       stages: [stage],
-      members: [{ person_id: 2, role: "pic", label: "" }],
+      members: [
+        {
+          person_id: "00000000-0000-4000-8000-000000000002",
+          role: "pic",
+          label: "",
+        },
+      ],
       stakeholders: [],
       raci: assignments,
     };
@@ -115,22 +117,32 @@ test("a loaded workspace completes a stage and saves RACI using successive proje
   assert.equal(writes[0].version, '"3"');
   assert.equal(writes[0].body.done, true);
   assert.equal("id" in writes[0].body, false);
-  fireEvent.click(screen.getByRole("tab", { name: "Matriks RACI" }));
-  fireEvent.change(
-    screen.getByLabelText("Persetujuan scope dan anggaran, Orang fiktif"),
-    { target: { value: "A" } },
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Persetujuan scope dan anggaran, Orang fiktif: tidak terlibat",
+    }),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Simpan RACI" }));
   await waitFor(() => assert.equal(writes.length, 2));
-  assert.equal(writes[1].version, '"4"');
-  assert.deepEqual(writes[1].body, {
-    assignments: [{ activity: "scope", subject: "pic", value: "A" }],
-  });
   await waitFor(() =>
     assert.equal(
-      (screen.getByRole("button", { name: "Simpan RACI" }) as HTMLButtonElement)
-        .disabled,
-      true,
+      (
+        screen.getByRole("button", {
+          name: "Persetujuan scope dan anggaran, Orang fiktif: R",
+        }) as HTMLButtonElement
+      ).disabled,
+      false,
     ),
   );
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Persetujuan scope dan anggaran, Orang fiktif: R",
+    }),
+  );
+  await waitFor(() => assert.equal(writes.length, 3));
+  assert.equal(writes[1].version, '\"4\"');
+  assert.equal(writes[2].version, '\"5\"');
+  assert.deepEqual(writes[2].body, {
+    assignments: [{ activity: "scope", subject: "pic", value: "A" }],
+  });
+  await screen.findByText("✓ 1 A");
 });

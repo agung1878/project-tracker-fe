@@ -10,6 +10,20 @@ export function formatDate(value: string, long = false): string {
 export function dateOnly(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
+export function addMonths(value: string, months: number): string {
+  const date = new Date(`${value}T12:00:00`);
+  if (Number.isNaN(date.getTime())) return "";
+  const day = date.getDate();
+  date.setDate(1);
+  date.setMonth(date.getMonth() + months);
+  const lastDay = new Date(
+    date.getFullYear(),
+    date.getMonth() + 1,
+    0,
+  ).getDate();
+  date.setDate(Math.min(day, lastDay));
+  return dateOnly(date);
+}
 export function initials(name: string): string {
   return (
     name
@@ -21,7 +35,7 @@ export function initials(name: string): string {
       .toUpperCase() || "—"
   );
 }
-export const personName = (id: number, people: Person[]) =>
+export const personName = (id: string, people: Person[]) =>
   people.find((p) => p.id === id)?.nama || `Orang #${id}`;
 export function picName(bundle: Bundle, people: Person[]): string {
   const pic = bundle.members.find((m) => m.role === "pic");
@@ -66,14 +80,21 @@ export function filterProjects(
       (!status || p.status === status) &&
       (!picId ||
         workspace.bundles[p.id].members.some(
-          (m) => m.role === "pic" && m.person_id === Number(picId),
+          (m) => m.role === "pic" && m.person_id === picId,
         )) &&
       (!needle ||
         [
           p.nama,
-          p.kode,
           p.klien,
           p.catatan,
+          ...workspace.bundles[p.id].stages.flatMap((s) => [
+            s.nama,
+            s.catatan,
+            ...s.assignee_ids.map((id) => personName(id, workspace.people)),
+          ]),
+          ...workspace.bundles[p.id].stakeholderIds.map(
+            (id) => workspace.stakeholders.find((s) => s.id === id)?.nama || "",
+          ),
           ...workspace.bundles[p.id].members.map((m) =>
             personName(m.person_id, workspace.people),
           ),
@@ -82,4 +103,38 @@ export function filterProjects(
           .toLocaleLowerCase("id")
           .includes(needle)),
   );
+}
+
+export function projectPath(project: Project, projects: Project[]): string {
+  const names = [project.nama],
+    seen = new Set([project.id]);
+  let id = project.parent_project_id;
+  while (id != null && !seen.has(id)) {
+    seen.add(id);
+    const parent = projects.find((p) => p.id === id);
+    if (!parent) break;
+    names.unshift(parent.nama);
+    id = parent.parent_project_id;
+  }
+  return names.join(" / ");
+}
+export function parentCandidates(
+  projects: Project[],
+  currentId?: string,
+): Project[] {
+  if (currentId === undefined) return projects;
+  const excluded = new Set([currentId]);
+  let count = 0;
+  while (count !== excluded.size) {
+    count = excluded.size;
+    for (const p of projects)
+      if (p.parent_project_id != null && excluded.has(p.parent_project_id))
+        excluded.add(p.id);
+  }
+  return projects.filter((p) => !excluded.has(p.id));
+}
+export function projectRelation(project: Project, projects: Project[]): string {
+  if (project.parent_project_id == null) return "Project utama";
+  const parent = projects.find((p) => p.id === project.parent_project_id);
+  return `Subproject dari ${parent?.nama || "project #" + project.parent_project_id}`;
 }

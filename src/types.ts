@@ -24,13 +24,13 @@ export const ROLES = {
 export type Status = (typeof STATUSES)[number];
 export type Role = keyof typeof ROLES;
 export interface Meta {
-  id: number;
+  id: string;
   version: number;
   created_at: string;
   updated_at: string;
 }
 export interface ProjectInput {
-  kode: string;
+  parent_project_id: string | null;
   nama: string;
   klien: string;
   mulai: string;
@@ -45,12 +45,19 @@ export interface Project extends Meta, ProjectInput {
 }
 export interface PersonInput {
   nama: string;
-  jabatan: string;
+  jabatan_id: string | null;
   divisi: string;
   skill: string;
   catatan: string;
 }
-export interface Person extends Meta, PersonInput {}
+export interface Person extends Meta, PersonInput {
+  jabatan: string;
+  username: string;
+  email: string;
+  is_active: boolean;
+  must_change_password: boolean;
+  has_password: boolean;
+}
 export interface StakeholderInput {
   nama: string;
   peran: "BOD" | "Klien" | "Internal" | "Lainnya";
@@ -70,22 +77,22 @@ export interface StageInput {
   doneAt: string;
   catatan: string;
   src: "" | "plane";
-  assignee_ids: number[];
+  assignee_ids: string[];
 }
 export interface Stage extends StageInput {
-  id: number;
-  project_id: number;
+  id: string;
+  project_id: string;
   position: number;
 }
 export interface Member {
-  person_id: number;
+  person_id: string;
   role: Role;
   label: string;
 }
 export interface Assignment {
   activity: string;
   subject: "pic" | "stakeholder";
-  stakeholder_id?: number;
+  stakeholder_id?: string;
   value: "R" | "A" | "C" | "I";
 }
 export interface Activity {
@@ -106,7 +113,7 @@ export interface Bundle {
   project: Project;
   stages: Stage[];
   members: Member[];
-  stakeholderIds: number[];
+  stakeholderIds: string[];
   raci: Assignment[];
   version: number;
 }
@@ -115,5 +122,25 @@ export interface Workspace {
   people: Person[];
   stakeholders: Stakeholder[];
   activities: Activity[];
-  bundles: Record<number, Bundle>;
+  bundles: Record<string, Bundle>;
+}
+export interface Session {
+  person: Person;
+  permissions: string[];
+  is_superadmin: boolean;
+  csrf_token: string;
+}
+export interface JabatanInput {
+  nama: string;
+  catatan: string;
+  is_active: boolean;
+  permission_ids: string[];
+}
+export interface Jabatan extends Meta, JabatanInput {
+  is_superadmin: boolean;
+}
+export interface Permission extends Meta {
+  code: string;
+  nama: string;
+  is_system: boolean;
 }

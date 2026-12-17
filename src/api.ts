@@ -16,6 +16,11 @@ import type {
   Workspace,
 } from "./types.js";
 
+let csrfToken = "";
+export const setCSRF = (token: string) => {
+  csrfToken = token;
+};
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -31,8 +36,14 @@ export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.code === "version_conflict")
       return "Data ini berubah di server. Draf Anda tetap tersimpan di formulir. Muat ulang formulir untuk meninjau versi terbaru sebelum menyimpan lagi.";
+    if (error.code === "invalid_parent")
+      return "Parent project tidak boleh project itu sendiri atau subproject di bawahnya.";
     if (error.code === "reference_conflict")
-      return "Data masih dipakai atau salah satu referensinya sudah dihapus. Periksa tim, tahapan, dan stakeholder sebelum mencoba lagi.";
+      return "Data masih dipakai atau salah satu referensinya sudah dihapus. Periksa parent project, subproject, tim, tahapan, dan stakeholder sebelum mencoba lagi.";
+    if (error.code === "invalid_credentials")
+      return "Username atau password tidak benar.";
+    if (error.code === "forbidden")
+      return "Anda tidak memiliki izin untuk tindakan ini.";
     if (error.status === 401)
       return "Sesi Anda berakhir. Masuk kembali sebelum melanjutkan.";
     return `${error.field ? `${error.field}: ` : ""}${error.message}`;
@@ -56,6 +67,8 @@ export async function request<T>(
     headers.set("Content-Type", "application/json");
   if (options.version !== undefined)
     headers.set("If-Match", `"${options.version}"`);
+  if (options.method && options.method !== "GET" && csrfToken)
+    headers.set("X-CSRF-Token", csrfToken);
   const response = await fetch(`/api/v1${path}`, {
     method: options.method || "GET",
     headers,
@@ -83,6 +96,13 @@ export async function request<T>(
     const detail = (
       value as { error?: { code?: string; message?: string; field?: string } }
     )?.error;
+    if (
+      response.status === 401 &&
+      detail?.code === "unauthenticated" &&
+      path !== "/auth/me" &&
+      typeof window !== "undefined"
+    )
+      window.dispatchEvent(new Event("auth-expired"));
     throw new ApiError(
       response.status,
       detail?.code || "request_failed",
@@ -115,7 +135,7 @@ export async function listAll<T>(
   );
 }
 export async function loadBundle(
-  id: number,
+  id: string,
   signal?: AbortSignal,
 ): Promise<Bundle> {
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -124,7 +144,7 @@ export async function loadBundle(
       request<Project>(path, { signal }),
       request<Versioned<Stage[]>>(`${path}/stages`, { signal }),
       request<Versioned<Member[]>>(`${path}/members`, { signal }),
-      request<Versioned<number[]>>(`${path}/stakeholders`, { signal }),
+      request<Versioned<string[]>>(`${path}/stakeholders`, { signal }),
       request<Versioned<Assignment[]>>(`${path}/raci`, { signal }),
     ]);
     if (
@@ -149,14 +169,21 @@ export async function loadBundle(
     "Data berubah saat dimuat. Muat ulang untuk mendapatkan versi yang konsisten.",
   );
 }
-export async function loadWorkspace(signal?: AbortSignal): Promise<Workspace> {
+export async function loadWorkspace(
+  signal?: AbortSignal,
+  allowed: (permission: string) => boolean = () => true,
+): Promise<Workspace> {
   const [projects, people, stakeholders, activities] = await Promise.all([
     listAll<Project>("/projects", signal),
-    listAll<Person>("/people", signal),
-    listAll<Stakeholder>("/stakeholders", signal),
+    allowed("people.view")
+      ? listAll<Person>("/people", signal)
+      : Promise.resolve([] as Person[]),
+    allowed("stakeholders.view")
+      ? listAll<Stakeholder>("/stakeholders", signal)
+      : Promise.resolve([] as Stakeholder[]),
     request<{ data: Activity[] }>("/raci-activities", { signal }),
   ]);
-  const bundles: Record<number, Bundle> = {};
+  const bundles: Record<string, Bundle> = {};
   // Bound concurrent aggregate reads so larger workspaces do not flood the API.
   let next = 0;
   await Promise.all(
@@ -178,7 +205,7 @@ export async function loadWorkspace(signal?: AbortSignal): Promise<Workspace> {
 
 // Select writable fields explicitly: the Go API rejects response metadata.
 export const projectInput = (p: ProjectInput): ProjectInput => ({
-  kode: p.kode,
+  parent_project_id: p.parent_project_id ?? null,
   nama: p.nama,
   klien: p.klien,
   mulai: p.mulai,
@@ -188,7 +215,7 @@ export const projectInput = (p: ProjectInput): ProjectInput => ({
 });
 export const personInput = (p: PersonInput): PersonInput => ({
   nama: p.nama,
-  jabatan: p.jabatan,
+  jabatan_id: p.jabatan_id ?? null,
   divisi: p.divisi,
   skill: p.skill,
   catatan: p.catatan,
@@ -243,7 +270,7 @@ export const api = {
     ),
   remove: (
     resource: "projects" | "people" | "stakeholders",
-    item: { id: number; version: number },
+    item: { id: string; version: number },
   ) =>
     request<void>(`/${resource}/${item.id}`, {
       method: "DELETE",
@@ -254,7 +281,7 @@ export const api = {
       method: "DELETE",
       version: bundle.version,
     }),
-  reorder: (bundle: Bundle, ids: number[]) =>
+  reorder: (bundle: Bundle, ids: string[]) =>
     request(`/projects/${bundle.project.id}/stages/order`, {
       method: "PUT",
       body: { ids },
@@ -266,7 +293,7 @@ export const api = {
       body: { members },
       version: bundle.version,
     }),
-  stakeholders: (bundle: Bundle, ids: number[]) =>
+  stakeholders: (bundle: Bundle, ids: string[]) =>
     request(`/projects/${bundle.project.id}/stakeholders`, {
       method: "PUT",
       body: { ids },
